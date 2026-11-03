@@ -122,14 +122,26 @@ function showToast(message) {
 }
 
 // --- DISPARO AUTOMÁTICO DE DOWNLOAD NO COMPUTADOR ---
+function sanitizeMediaUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const u = new URL(rawUrl, window.location.origin);
+    if (u.protocol === "https:" || u.protocol === "http:" || u.protocol === "blob:") {
+      return u.href;
+    }
+  } catch (_) {}
+  return "";
+}
+
 function triggerAutoSaveToComputer(downloadUrl, filename = "video") {
-  if (!downloadUrl) return;
+  const safeUrl = sanitizeMediaUrl(downloadUrl);
+  if (!safeUrl) return;
 
   // O link direto possui cabeçalho HTTP "Content-Disposition: attachment".
   // Ao acionar via <a> na mesma janela (sem target="_blank" e sem iframe bloqueado por X-Frame-Options),
   // o navegador mantém a página atual intacta e inicia imediatamente o download do arquivo .mp4/.mp3!
   const a = document.createElement("a");
-  a.href = downloadUrl;
+  a.href = safeUrl;
   a.setAttribute("download", filename);
   a.setAttribute("rel", "noreferrer");
   a.style.display = "none";
@@ -155,10 +167,16 @@ function escapeHtml(str) {
 function extractYouTubeId(url) {
   try {
     const u = new URL(url);
-    if (u.hostname.includes("youtu.be")) return u.pathname.slice(1).split("/")[0];
-    if (u.searchParams.get("v")) return u.searchParams.get("v");
-    const m = u.pathname.match(/\/(shorts|embed|live)\/([^/?&]+)/);
-    if (m) return m[2];
+    let candidate = null;
+    if (u.hostname.includes("youtu.be")) {
+      candidate = u.pathname.slice(1).split("/")[0];
+    } else if (u.searchParams.get("v")) {
+      candidate = u.searchParams.get("v");
+    } else {
+      const m = u.pathname.match(/\/(shorts|embed|live)\/([^/?&]+)/);
+      if (m) candidate = m[2];
+    }
+    return candidate && /^[a-zA-Z0-9_-]{11}$/.test(candidate) ? candidate : null;
   } catch (_) {}
   return null;
 }
@@ -190,7 +208,12 @@ async function handleAddDownload() {
 
   let parsedUrl;
   try {
-    parsedUrl = new URL(rawUrl).href;
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:" && u.protocol !== "http:") {
+      showToast("⚠️ Insira um link válido começando com https://");
+      return;
+    }
+    parsedUrl = u.href;
   } catch (_) {
     showToast("⚠️ Insira um link válido começando com https://");
     return;
@@ -301,8 +324,13 @@ async function createDownloadCard(opts) {
   if (cancelled) return;
 
   titleEl.textContent = meta.title || url;
-  if (meta.thumbnail) {
-    thumbEl.innerHTML = `<img src="${meta.thumbnail}" alt="Thumbnail" loading="lazy" />`;
+  const safeMetaThumb = sanitizeMediaUrl(meta.thumbnail);
+  if (safeMetaThumb) {
+    const img = document.createElement("img");
+    img.src = safeMetaThumb;
+    img.alt = "Thumbnail";
+    img.loading = "lazy";
+    thumbEl.replaceChildren(img);
   } else {
     thumbEl.textContent = iconMode;
   }
@@ -389,8 +417,15 @@ async function createDownloadCard(opts) {
     titleEl.textContent = initData.title;
   }
   if (initData.thumbnail && !meta.thumbnail) {
-    meta.thumbnail = initData.thumbnail;
-    thumbEl.innerHTML = `<img src="${initData.thumbnail}" alt="Thumbnail" loading="lazy" />`;
+    const safeInitThumb = sanitizeMediaUrl(initData.thumbnail);
+    if (safeInitThumb) {
+      meta.thumbnail = safeInitThumb;
+      const img = document.createElement("img");
+      img.src = safeInitThumb;
+      img.alt = "Thumbnail";
+      img.loading = "lazy";
+      thumbEl.replaceChildren(img);
+    }
   }
 
   let finalDownloadUrl = initData.downloadUrl || null;
@@ -565,7 +600,9 @@ function openPreviewModal(meta, directUrl, trim) {
     modalBody.appendChild(iframe);
   } else if (directUrl) {
     const video = document.createElement("video");
-    video.src = directUrl;
+    const safeDirectUrl = sanitizeMediaUrl(directUrl);
+    if (!safeDirectUrl) return;
+    video.src = safeDirectUrl;
     video.controls = true;
     video.autoplay = true;
     video.style.maxWidth = "100%";
@@ -603,8 +640,8 @@ async function processLocalConversion(file, targetFormat) {
   card.innerHTML = `
     <div class="item-thumb">${icon}</div>
     <div class="item-body">
-      <div class="item-info">Convertendo para ${targetFormat.toUpperCase()}...</div>
-      <div class="item-title">${file.name}</div>
+      <div class="item-info">Convertendo para ${escapeHtml(targetFormat.toUpperCase())}...</div>
+      <div class="item-title">${escapeHtml(file.name)}</div>
       <div class="progress-track">
         <div class="progress-bar ${isAudio ? "audio" : "video"}" style="width: 20%"></div>
       </div>
@@ -764,11 +801,12 @@ function renderHistory() {
     const row = document.createElement("div");
     row.className = "download-item";
     const isAudio = item.mode === "audio";
+    const safeHistThumb = sanitizeMediaUrl(item.thumbnail);
     row.innerHTML = `
       <div class="item-thumb">
         ${
-          item.thumbnail
-            ? `<img src="${escapeHtml(item.thumbnail)}" alt="Thumb" loading="lazy" />`
+          safeHistThumb
+            ? `<img src="${escapeHtml(safeHistThumb)}" alt="Thumb" loading="lazy" />`
             : isAudio
             ? "🎵"
             : "🎬"

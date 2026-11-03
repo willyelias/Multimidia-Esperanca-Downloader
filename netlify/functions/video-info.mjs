@@ -1,25 +1,78 @@
 // Netlify Serverless Function: Obtém metadados do vídeo ou playlist (YouTube, TikTok, Instagram, X, Vimeo, etc.)
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Content-Type": "application/json; charset=utf-8",
-};
+const ALLOWED_ORIGINS = new Set([
+  "https://multimidiadownloadesperanca.netlify.app",
+  "http://localhost:8888",
+  "http://localhost:3000",
+  "http://127.0.0.1:8888",
+]);
+
+function buildCorsHeaders(event) {
+  const origin = event?.headers?.origin || event?.headers?.Origin || "";
+  const allowedOrigin = ALLOWED_ORIGINS.has(origin)
+    ? origin
+    : "https://multimidiadownloadesperanca.netlify.app";
+  return {
+    "Access-Control-Allow-Origin": allowedOrigin,
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Vary": "Origin",
+    "Content-Type": "application/json; charset=utf-8",
+  };
+}
+
+function isSafePublicHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length > 2048) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== "80" && u.port !== "443") return false;
+
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      h === "localhost" ||
+      h === "0.0.0.0" ||
+      h === "::1" ||
+      h === "::" ||
+      h.startsWith("fe80:") ||
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      h.startsWith("127.") ||
+      h.startsWith("10.") ||
+      h.startsWith("192.168.") ||
+      h.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h) ||
+      /^\d+$/.test(h) ||
+      h.endsWith(".internal") ||
+      h.endsWith(".local") ||
+      !h.includes(".")
+    ) {
+      return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 function extractYouTubeId(url) {
   try {
     const u = new URL(url);
+    let candidate = null;
     if (u.hostname.includes("youtu.be")) {
-      return u.pathname.slice(1).split("/")[0];
+      candidate = u.pathname.slice(1).split("/")[0];
+    } else if (u.searchParams.get("v")) {
+      candidate = u.searchParams.get("v");
+    } else {
+      const shortsMatch = u.pathname.match(/\/(shorts|embed|live)\/([^/?&]+)/);
+      if (shortsMatch) candidate = shortsMatch[2];
     }
-    if (u.searchParams.get("v")) {
-      return u.searchParams.get("v");
-    }
-    const shortsMatch = u.pathname.match(/\/(shorts|embed|live)\/([^/?&]+)/);
-    if (shortsMatch) return shortsMatch[2];
-  } catch (_) {}
-  return null;
+    return candidate && /^[a-zA-Z0-9_-]{11}$/.test(candidate) ? candidate : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function detectPlatform(url) {
@@ -52,26 +105,52 @@ async function fetchWithTimeout(resource, options = {}, timeout = 6500) {
 }
 
 export async function handler(event) {
+  const headers = buildCorsHeaders(event);
+
   if (event.httpMethod === "OPTIONS") {
-    return { statusCode: 200, headers: CORS_HEADERS, body: "" };
+    return { statusCode: 200, headers, body: "" };
+  }
+
+  if (event.httpMethod !== "GET" && event.httpMethod !== "POST") {
+    return {
+      statusCode: 405,
+      headers,
+      body: JSON.stringify({ error: "Método HTTP não permitido." }),
+    };
   }
 
   try {
     let targetUrl = event.queryStringParameters?.url;
     if (!targetUrl && event.body) {
-      const parsed = JSON.parse(event.body);
-      targetUrl = parsed.url;
+      if (event.body.length > 4096) {
+        return {
+          statusCode: 413,
+          headers,
+          body: JSON.stringify({ error: "Payload excede o limite permitido." }),
+        };
+      }
+      try {
+        const parsed = JSON.parse(event.body);
+        targetUrl = parsed?.url;
+      } catch (_) {
+        return {
+          statusCode: 400,
+          headers,
+          body: JSON.stringify({ error: "Formato JSON inválido na requisição." }),
+        };
+      }
     }
 
-    if (!targetUrl) {
+    targetUrl = typeof targetUrl === "string" ? targetUrl.trim() : "";
+
+    if (!targetUrl || !isSafePublicHttpUrl(targetUrl)) {
       return {
         statusCode: 400,
-        headers: CORS_HEADERS,
-        body: JSON.stringify({ error: "URL não informada." }),
+        headers,
+        body: JSON.stringify({ error: "URL pública válida (http/https) é obrigatória." }),
       };
     }
 
-    targetUrl = targetUrl.trim();
     const platform = detectPlatform(targetUrl);
     const ytId = extractYouTubeId(targetUrl);
 
@@ -86,7 +165,7 @@ export async function handler(event) {
           const d = tikJson.data;
           return {
             statusCode: 200,
-            headers: CORS_HEADERS,
+            headers,
             body: JSON.stringify({
               title: d.title || "Vídeo do TikTok",
               author: d.author?.nickname || d.author?.unique_id || "TikTok",
@@ -112,13 +191,13 @@ export async function handler(event) {
 
       for (const base of pipedInstances) {
         try {
-          const r = await fetchWithTimeout(`${base}/streams/${ytId}`, {}, 4000);
+          const r = await fetchWithTimeout(`${base}/streams/${encodeURIComponent(ytId)}`, {}, 4000);
           if (r.ok) {
             const data = await r.json();
             if (data && data.title) {
               return {
                 statusCode: 200,
-                headers: CORS_HEADERS,
+                headers,
                 body: JSON.stringify({
                   id: ytId,
                   title: data.title,
@@ -149,7 +228,7 @@ export async function handler(event) {
         if (oe && !oe.error && oe.title) {
           return {
             statusCode: 200,
-            headers: CORS_HEADERS,
+            headers,
             body: JSON.stringify({
               id: ytId,
               title: oe.title,
@@ -170,7 +249,7 @@ export async function handler(event) {
     if (ytId) {
       return {
         statusCode: 200,
-        headers: CORS_HEADERS,
+        headers,
         body: JSON.stringify({
           id: ytId,
           title: `Vídeo do YouTube (${ytId})`,
@@ -185,7 +264,7 @@ export async function handler(event) {
 
     return {
       statusCode: 200,
-      headers: CORS_HEADERS,
+      headers,
       body: JSON.stringify({
         title: `Mídia de ${platform}`,
         author: platform,
@@ -195,13 +274,12 @@ export async function handler(event) {
         url: targetUrl,
       }),
     };
-  } catch (err) {
+  } catch (_) {
     return {
       statusCode: 500,
-      headers: CORS_HEADERS,
+      headers,
       body: JSON.stringify({
         error: "Falha ao processar informações do link.",
-        details: err.message,
       }),
     };
   }

@@ -48,6 +48,14 @@ def validar_tempo_corte(valor: str) -> str:
     raise ValueError(f"Formato de tempo inválido: '{valor}'. Use MM:SS ou HH:MM:SS.")
 
 
+def validar_url_publica(url: str) -> str:
+    """Garante que a URL seja estritamente HTTP/HTTPS e não comece com '-' (evita Argument Injection)."""
+    u = (url or "").strip()
+    if not u or u.startswith("-") or not re.match(r"^https?://[^\s/$.?#].[^\s]*$", u, re.IGNORECASE):
+        raise ValueError("Insira um link válido começando com https:// ou http://")
+    return u
+
+
 def tempo_para_segundos(tempo_str: str) -> float:
     """Converte HH:MM:SS.xx ou MM:SS para segundos."""
     partes = tempo_str.strip().split(":")
@@ -510,7 +518,7 @@ class DownloadItem(ctk.CTkFrame):
 
     def _logic_completa(self):
         try:
-            clean_url = self.url.split("?turnstile")[0].strip()
+            clean_url = validar_url_publica(self.url.split("?turnstile")[0].strip())
             ext_final = "mp3" if self.mode == "audio" else "mp4"
             creation_flags = (
                 subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -558,8 +566,10 @@ class DownloadItem(ctk.CTkFrame):
                     "--dump-json",
                     "--no-playlist",
                     "--no-warnings",
+                    *self._get_auth_args(),
+                    "--",
                     clean_url,
-                ] + self._get_auth_args()
+                ]
 
                 res = subprocess.run(
                     cmd_info,
@@ -576,6 +586,7 @@ class DownloadItem(ctk.CTkFrame):
                         "--dump-json",
                         "--no-playlist",
                         "--no-warnings",
+                        "--",
                         clean_url,
                     ]
                     res_retry = subprocess.run(
@@ -719,7 +730,7 @@ class DownloadItem(ctk.CTkFrame):
             if ffmpeg_bin and os.path.exists(ffmpeg_bin):
                 cmd_down.extend(["--ffmpeg-location", os.path.dirname(ffmpeg_bin)])
 
-            cmd_down.append(clean_url)
+            cmd_down.extend(["--", clean_url])
 
             self.processo = subprocess.Popen(
                 cmd_down,
@@ -2066,11 +2077,12 @@ class App(ctk.CTk):
         threading.Thread(target=self.manage_tools, args=(True,), daemon=True).start()
 
     def _download_with_progress(self, url, dest_path, label_prefix):
-        resp = requests.get(url, stream=True, timeout=30)
+        part_path = f"{dest_path}.part"
+        resp = requests.get(url, stream=True, timeout=30, verify=True)
         resp.raise_for_status()
         total = int(resp.headers.get("content-length", 0))
         downloaded = 0
-        with open(dest_path, "wb") as f:
+        with open(part_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
                 if chunk:
                     f.write(chunk)
@@ -2080,6 +2092,13 @@ class App(ctk.CTk):
                         self._set_tools_status(
                             f"⬇ {label_prefix}: {pct*100:.0f}%", color="#60a5fa"
                         )
+        if total > 0 and downloaded < total:
+            try:
+                os.remove(part_path)
+            except Exception:
+                pass
+            raise RuntimeError("Download incompleto do componente.")
+        os.replace(part_path, dest_path)
 
     def manage_tools(self, force=False):
         yt = os.path.join(self.bin_dir, "yt-dlp.exe")
@@ -2122,12 +2141,11 @@ class App(ctk.CTk):
                     )
                     with zipfile.ZipFile(temp_zip) as z:
                         for m in z.infolist():
-                            if m.filename.endswith("ffmpeg.exe"):
-                                m.filename = "ffmpeg.exe"
-                                z.extract(m, self.bin_dir)
-                            elif m.filename.endswith("ffprobe.exe"):
-                                m.filename = "ffprobe.exe"
-                                z.extract(m, self.bin_dir)
+                            base_member = os.path.basename(m.filename)
+                            if base_member in ("ffmpeg.exe", "ffprobe.exe"):
+                                target_bin = os.path.join(self.bin_dir, base_member)
+                                with z.open(m) as src_f, open(target_bin, "wb") as dst_f:
+                                    shutil.copyfileobj(src_f, dst_f)
                     if os.path.exists(temp_zip):
                         os.remove(temp_zip)
 
@@ -2154,6 +2172,10 @@ class App(ctk.CTk):
         url = self.entry_link.get().strip()
         if not url:
             return
+        try:
+            url = validar_url_publica(url)
+        except ValueError as err:
+            return messagebox.showwarning("Link Inválido", str(err))
 
         trim_range = None
         if self.check_trim.get():
@@ -2220,12 +2242,14 @@ class App(ctk.CTk):
                 self.ytdlp_ready_event.wait()
 
             yt_dlp_bin = self.tools["yt-dlp"]
+            clean_pl_url = validar_url_publica(url)
             cmd = [
                 yt_dlp_bin,
                 "--flat-playlist",
                 "--dump-single-json",
                 "--no-warnings",
-                url,
+                "--",
+                clean_pl_url,
             ]
             creation_flags = (
                 subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
