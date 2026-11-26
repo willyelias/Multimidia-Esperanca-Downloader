@@ -341,10 +341,10 @@ async function createDownloadCard(opts) {
   // Passo 2: Inicia o job diretamente pelo IP do navegador do usuário (com fallback Serverless)
   // Isso garante que o token de download gerado pelo CDN seja vinculado ao IP do próprio computador do usuário!
   let initData = null;
+  // Na versão Web, o perfil "4k" da API externa entrega WebM/VP9 (incompatível com Holyrics).
+  // Mantemos estritamente os perfis H.264 + AAC em container MP4 real ("1080", "720", "480", "360").
   const formatParam = isAudio
     ? "mp3"
-    : quality === "2160"
-    ? "4k"
     : ["1080", "720", "480", "360"].includes(String(quality))
     ? String(quality)
     : "1080";

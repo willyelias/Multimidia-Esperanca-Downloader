@@ -18,6 +18,20 @@ import customtkinter as ctk
 from PIL import Image
 from plyer import notification
 
+APP_VERSION = "2.1.0"
+VERSION_CHECK_URLS = (
+    "https://multimidiadownloadesperanca.netlify.app/version.json",
+    "https://raw.githubusercontent.com/willyelias/Multimidia-Esperanca-Downloader/main/web/version.json",
+)
+
+
+def parse_version_tuple(v_str: str):
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", str(v_str))[:4])
+    except Exception:
+        return (0, 0, 0)
+
+
 
 # --- FUNÇÃO PARA RECURSOS EMBUTIDOS NO .EXE (PyInstaller) ---
 def resource_path(relative_path):
@@ -392,6 +406,191 @@ class DownloadItem(ctk.CTkFrame):
             return ["--cookies", auth_val]
         return []
 
+    def _garantir_compatibilidade_holyrics(self, filepath):
+        """
+        Verifica se o arquivo MP4 baixado utiliza vídeo H.264 (avc1) + yuv420p e áudio AAC.
+        Caso o vídeo tenha vindo em VP9, AV1 ou HEVC (comum em 4K/YouTube/TikTok) ou áudio Opus,
+        converte automaticamente via FFmpeg para H.264 + AAC (100% compatível com Holyrics).
+        """
+        if self.mode == "audio" or not filepath or not os.path.exists(filepath):
+            return filepath
+
+        ffmpeg_bin = self.tools_path.get("ffmpeg")
+        if not ffmpeg_bin or not os.path.exists(ffmpeg_bin):
+            return filepath
+
+        ffprobe_bin = os.path.join(os.path.dirname(ffmpeg_bin), "ffprobe.exe")
+        if not os.path.exists(ffprobe_bin):
+            ffprobe_bin = shutil.which("ffprobe")
+
+        creation_flags = (
+            subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        )
+
+        vcodec = ""
+        acodec = ""
+        pix_fmt = ""
+        total_duration = None
+
+        if ffprobe_bin and os.path.exists(ffprobe_bin):
+            try:
+                probe_cmd = [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,pix_fmt:format=duration",
+                    "-of",
+                    "json",
+                    "--",
+                    filepath,
+                ]
+                res_p = subprocess.run(
+                    probe_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creation_flags,
+                    timeout=15,
+                )
+                if res_p.returncode == 0 and res_p.stdout:
+                    pdata = json.loads(res_p.stdout)
+                    for st in pdata.get("streams", []):
+                        ctype = st.get("codec_type")
+                        if ctype == "video" and not vcodec:
+                            vcodec = (st.get("codec_name") or "").lower()
+                            pix_fmt = (st.get("pix_fmt") or "").lower()
+                        elif ctype == "audio" and not acodec:
+                            acodec = (st.get("codec_name") or "").lower()
+                    dur_str = (pdata.get("format") or {}).get("duration")
+                    if dur_str:
+                        total_duration = float(dur_str)
+            except Exception:
+                pass
+
+        if not vcodec:
+            try:
+                res_i = subprocess.run(
+                    [ffmpeg_bin, "-hide_banner", "-i", filepath],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creation_flags,
+                    timeout=15,
+                )
+                info_out = (res_i.stderr or "") + (res_i.stdout or "")
+                m_v = re.search(r"Video:\s*([a-zA-Z0-9_]+)", info_out)
+                if m_v:
+                    vcodec = m_v.group(1).lower()
+                if "yuv420p" in info_out.lower():
+                    pix_fmt = "yuv420p"
+                m_a = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", info_out)
+                if m_a:
+                    acodec = m_a.group(1).lower()
+                m_d = re.search(r"Duration:\s*(\d+:\d+:\d+\.\d+)", info_out)
+                if m_d:
+                    total_duration = tempo_para_segundos(m_d.group(1))
+            except Exception:
+                pass
+
+        video_ok = vcodec == "h264" and (not pix_fmt or pix_fmt == "yuv420p")
+        audio_ok = (not acodec) or (acodec == "aac")
+
+        if video_ok and audio_ok and filepath.lower().endswith(".mp4"):
+            return filepath
+
+        temp_out = os.path.splitext(filepath)[0] + "_holyrics_tmp.mp4"
+        final_mp4 = os.path.splitext(filepath)[0] + ".mp4"
+
+        cmd_conv = [ffmpeg_bin, "-y", "-i", filepath]
+        if video_ok:
+            cmd_conv.extend(["-c:v", "copy"])
+        else:
+            cmd_conv.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "20",
+                ]
+            )
+
+        if audio_ok:
+            cmd_conv.extend(["-c:a", "copy"])
+        else:
+            cmd_conv.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"])
+
+        cmd_conv.extend(["-movflags", "+faststart", temp_out])
+
+        self._update_ui(
+            0.96, "Otimizando vídeo para Holyrics (H.264 + AAC)..."
+        )
+
+        proc = subprocess.Popen(
+            cmd_conv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creation_flags,
+        )
+
+        for line in proc.stdout:
+            if self.is_cancelled:
+                break
+            if total_duration is None:
+                m_dur = re.search(r"Duration:\s*(\d+:\d+:\d+\.\d+)", line)
+                if m_dur:
+                    try:
+                        total_duration = tempo_para_segundos(m_dur.group(1))
+                    except Exception:
+                        pass
+            else:
+                m_time = re.search(r"time=(\d+:\d+:\d+\.\d+)", line)
+                if m_time and total_duration > 0:
+                    try:
+                        cur = tempo_para_segundos(m_time.group(1))
+                        pct = min(0.99, cur / total_duration)
+                        self._update_ui(
+                            0.90 + 0.09 * pct,
+                            f"Convertendo para padrão Holyrics (H.264): {pct*100:.0f}%",
+                        )
+                    except Exception:
+                        pass
+
+        proc.wait()
+
+        if self.is_cancelled:
+            try:
+                if os.path.exists(temp_out):
+                    os.remove(temp_out)
+            except Exception:
+                pass
+            return filepath
+
+        if proc.returncode == 0 and os.path.exists(temp_out) and os.path.getsize(temp_out) > 0:
+            try:
+                if os.path.abspath(filepath) != os.path.abspath(final_mp4) and os.path.exists(filepath):
+                    os.remove(filepath)
+                os.replace(temp_out, final_mp4)
+                return final_mp4
+            except Exception:
+                return filepath
+        else:
+            try:
+                if os.path.exists(temp_out):
+                    os.remove(temp_out)
+            except Exception:
+                pass
+            return filepath
+
     def _try_cloud_direct_download(self, clean_url, ext_final):
         """
         Motor Online Direto (idêntico à versão Web do Netlify):
@@ -400,9 +599,7 @@ class DownloadItem(ctk.CTkFrame):
         """
         fmt = "mp3" if self.mode == "audio" else "1080"
         if self.mode != "audio":
-            if "4K" in self.quality:
-                fmt = "4k"
-            elif "720p" in self.quality:
+            if "720p" in self.quality:
                 fmt = "720"
             elif "480p" in self.quality:
                 fmt = "480"
@@ -506,6 +703,10 @@ class DownloadItem(ctk.CTkFrame):
             except Exception:
                 pass
             return True
+
+        if self.mode != "audio":
+            path_final = self._garantir_compatibilidade_holyrics(path_final)
+            self.final_absolute_path = path_final
 
         self._update_ui(
             1.0,
@@ -672,37 +873,52 @@ class DownloadItem(ctk.CTkFrame):
                     ]
                 )
             else:
-                cmd_down.extend(["--merge-output-format", "mp4"])
+                # Prioriza codecs H.264 (avc1) + AAC (mp4a) para compatibilidade universal (Holyrics, Windows Media, vMix, PowerPoint)
+                cmd_down.extend(
+                    [
+                        "--merge-output-format",
+                        "mp4",
+                        "-S",
+                        "vcodec:h264,fps,res,acodec:m4a",
+                        "--postprocessor-args",
+                        "Merger+ffmpeg:-movflags +faststart",
+                    ]
+                )
                 if "4K" in self.quality:
                     cmd_down.extend(
                         [
                             "--format",
-                            "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+                            "bestvideo[vcodec^=avc][height<=2160]+bestaudio[acodec^=mp4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
                         ]
                     )
                 elif "1080p" in self.quality:
                     cmd_down.extend(
                         [
                             "--format",
-                            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                            "bestvideo[vcodec^=avc][height<=1080]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
                         ]
                     )
                 elif "720p" in self.quality:
                     cmd_down.extend(
                         [
                             "--format",
-                            "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                            "bestvideo[vcodec^=avc][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
                         ]
                     )
                 elif "480p" in self.quality:
                     cmd_down.extend(
                         [
                             "--format",
-                            "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                            "bestvideo[vcodec^=avc][height<=480]+bestaudio[acodec^=mp4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
                         ]
                     )
                 else:
-                    cmd_down.extend(["--format", "bestvideo+bestaudio/best"])
+                    cmd_down.extend(
+                        [
+                            "--format",
+                            "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/bestvideo+bestaudio/best",
+                        ]
+                    )
 
             if self.subs and self.mode != "audio":
                 cmd_down.extend(
@@ -773,6 +989,11 @@ class DownloadItem(ctk.CTkFrame):
                         break
 
             if self.processo.returncode == 0 and os.path.exists(path_final_esperado):
+                if self.mode != "audio":
+                    path_final_esperado = self._garantir_compatibilidade_holyrics(
+                        path_final_esperado
+                    )
+                    self.final_absolute_path = path_final_esperado
                 self._update_ui(
                     1.0,
                     "Concluído! Arquivo salvo no seu computador.",
@@ -943,12 +1164,22 @@ class ConverterItem(ctk.CTkFrame):
                     [
                         "-c:v",
                         "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
                         "-preset",
                         "fast",
+                        "-crf",
+                        "20",
                         "-c:a",
                         "aac",
                         "-b:a",
                         "192k",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-movflags",
+                        "+faststart",
                         output_file,
                     ]
                 )
@@ -1036,6 +1267,8 @@ class App(ctk.CTk):
             "download_folder", os.path.join(os.path.expanduser("~"), "Downloads")
         )
         self.cookie_file = self.settings.get("cookie_file", None)
+        self.last_engine_check = float(self.settings.get("last_engine_check", 0))
+        self._cleanup_old_executable()
 
         self.ytdlp_ready_event = threading.Event()
         self.ffmpeg_ready_event = threading.Event()
@@ -1074,6 +1307,25 @@ class App(ctk.CTk):
                 target=self.manage_tools, args=(False,), daemon=True
             ).start(),
         )
+        self._schedule_periodic_auto_update()
+
+    def _cleanup_old_executable(self):
+        if getattr(sys, "frozen", False):
+            old_exe = f"{sys.executable}.old"
+            if os.path.exists(old_exe):
+                try:
+                    os.remove(old_exe)
+                except Exception:
+                    pass
+
+    def _schedule_periodic_auto_update(self):
+        def _periodic():
+            threading.Thread(
+                target=self.manage_tools, args=(False,), daemon=True
+            ).start()
+            self.after(2 * 3600 * 1000, _periodic)
+
+        self.after(2 * 3600 * 1000, _periodic)
 
     # --- PERSISTÊNCIA ---
     def _load_settings(self):
@@ -1092,6 +1344,7 @@ class App(ctk.CTk):
                     {
                         "download_folder": self.download_folder,
                         "cookie_file": self.cookie_file,
+                        "last_engine_check": self.last_engine_check,
                     },
                     f,
                     ensure_ascii=False,
@@ -2100,37 +2353,101 @@ class App(ctk.CTk):
             raise RuntimeError("Download incompleto do componente.")
         os.replace(part_path, dest_path)
 
+    def _check_and_apply_app_update(self, force=False):
+        """
+        Consulta version.json no servidor oficial e aplica atualização automática
+        do executável Windows (.exe) ou código-fonte sem interromper o usuário.
+        """
+        remote_info = None
+        for v_url in VERSION_CHECK_URLS:
+            try:
+                r = requests.get(
+                    f"{v_url}?t={int(datetime.now().timestamp())}",
+                    timeout=8,
+                    verify=True,
+                )
+                if r.ok:
+                    remote_info = r.json()
+                    if remote_info and remote_info.get("version"):
+                        break
+            except Exception:
+                pass
+
+        if not remote_info:
+            return False
+
+        remote_ver_str = str(remote_info.get("version", APP_VERSION))
+        if parse_version_tuple(remote_ver_str) <= parse_version_tuple(APP_VERSION):
+            return False
+
+        zip_url = remote_info.get(
+            "zip_url",
+            "https://multimidiadownloadesperanca.netlify.app/Multimidia-Esperanca-Downloader-Windows.zip",
+        )
+
+        if getattr(sys, "frozen", False) and sys.platform == "win32":
+            try:
+                self._set_tools_status(
+                    f"⬇ Atualizando v{remote_ver_str}...", color="#60a5fa"
+                )
+                update_zip = os.path.join(self.app_data_dir, "app_update_temp.zip")
+                self._download_with_progress(
+                    zip_url, update_zip, f"App v{remote_ver_str}"
+                )
+                new_exe_tmp = os.path.join(self.app_data_dir, "app_update_new.exe")
+                extracted_ok = False
+                with zipfile.ZipFile(update_zip) as z:
+                    for m in z.infolist():
+                        if m.filename.lower().endswith(".exe"):
+                            with z.open(m) as src_f, open(new_exe_tmp, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                            extracted_ok = True
+                            break
+                if os.path.exists(update_zip):
+                    os.remove(update_zip)
+
+                if extracted_ok and os.path.exists(new_exe_tmp) and os.path.getsize(new_exe_tmp) > 1000000:
+                    curr_exe = sys.executable
+                    old_exe = f"{curr_exe}.old"
+                    if os.path.exists(old_exe):
+                        try:
+                            os.remove(old_exe)
+                        except Exception:
+                            pass
+                    os.replace(curr_exe, old_exe)
+                    os.replace(new_exe_tmp, curr_exe)
+                    self._set_tools_status(
+                        f"●  Atualizado (v{remote_ver_str})", color=GREEN_BRIGHT
+                    )
+                    return True
+            except Exception:
+                pass
+        return False
+
     def manage_tools(self, force=False):
         yt = os.path.join(self.bin_dir, "yt-dlp.exe")
         ff = os.path.join(self.bin_dir, "ffmpeg.exe")
+        fp = os.path.join(self.bin_dir, "ffprobe.exe")
         sys_yt = shutil.which("yt-dlp")
         sys_ff = shutil.which("ffmpeg")
+        now_ts = datetime.now().timestamp()
 
         try:
-            if not os.path.exists(yt) or force:
-                if force and os.path.exists(yt):
-                    creation_flags = (
-                        subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-                    )
-                    subprocess.run(
-                        [yt, "-U"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=creation_flags,
-                    )
-                else:
-                    self._download_with_progress(
-                        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-                        yt,
-                        "Motor",
-                    )
+            if not os.path.exists(yt):
+                self._download_with_progress(
+                    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+                    yt,
+                    "Motor",
+                )
+                self.last_engine_check = now_ts
+                self._save_settings()
 
             self.tools["yt-dlp"] = yt if os.path.exists(yt) else sys_yt
             if self.tools["yt-dlp"]:
                 self.ytdlp_ready_event.set()
 
-            if not os.path.exists(ff):
-                if sys_ff and not force:
+            if not os.path.exists(ff) or (os.path.exists(ff) and not os.path.exists(fp) and not shutil.which("ffprobe")):
+                if sys_ff and shutil.which("ffprobe") and not force:
                     ff = sys_ff
                 else:
                     temp_zip = os.path.join(self.app_data_dir, "ffmpeg_temp.zip")
@@ -2156,7 +2473,29 @@ class App(ctk.CTk):
             if self.tools["yt-dlp"]:
                 self.ytdlp_ready_event.set()
             self.ffmpeg_ready_event.set()
-            self._set_tools_status("●  Servidor Online", color=GREEN_BRIGHT)
+
+            # Verificação automática periódica do motor yt-dlp (a cada 6h ou quando solicitado)
+            should_update_engine = force or ((now_ts - self.last_engine_check) > 6 * 3600)
+            if should_update_engine and os.path.exists(yt):
+                if force:
+                    self._set_tools_status("⏳ Verificando atualizações...", color="#FBBF24")
+                creation_flags = (
+                    subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                )
+                subprocess.run(
+                    [yt, "-U"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                    timeout=45,
+                )
+                self.last_engine_check = now_ts
+                self._save_settings()
+
+            # Verifica e aplica automaticamente atualizações do próprio aplicativo
+            updated_app = self._check_and_apply_app_update(force=force)
+            if not updated_app:
+                self._set_tools_status("●  Servidor Online", color=GREEN_BRIGHT)
         except Exception:
             self.tools = {
                 "yt-dlp": yt if os.path.exists(yt) else sys_yt,

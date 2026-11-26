@@ -236,7 +236,8 @@ export async function handler(event) {
         const tikJson = await tikRes.json();
         if (tikJson && tikJson.data) {
           const d = tikJson.data;
-          const directUrl = mode === "audio" ? d.music : d.hdplay || d.play;
+          // Prioriza d.play (H.264 avc1 universal p/ Holyrics) sobre d.hdplay (frequentemente HEVC/ByteVC1 incompatível)
+          const directUrl = mode === "audio" ? d.music : d.play || d.hdplay;
           if (directUrl) {
             return {
               statusCode: 200,
@@ -258,11 +259,11 @@ export async function handler(event) {
     }
 
     // 2. Inicia job JSON direto nos servidores de transcodificação (Suporta YouTube, Instagram, Facebook, X, Vimeo, etc.)
+    // Nota: na API online, "4k" entrega container WebM (VP9), que não roda no Holyrics como MP4.
+    // Para vídeo MP4 online, limitamos aos perfis H.264 MP4 nativos ("1080", "720", "480", "360").
     const formatParam =
       mode === "audio"
         ? "mp3"
-        : quality === "2160"
-        ? "4k"
         : ["1080", "720", "480", "360"].includes(quality)
         ? quality
         : "1080";
